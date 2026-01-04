@@ -1,3 +1,9 @@
+// Package repository содержит реализации репозиториев для работы с заказами и их
+// обработкой (выборка на обработку, фиксация результата начисления и т. д.).
+//
+// Этот файл отвечает за функциональность, необходимую воркеру начислений:
+// - "захват" заказов в обработку (ClaimOrders / ClaimNewOrders);
+// - транзакционное применение результата расчёта (ApplyAccrualResultTx).
 package repository
 
 import (
@@ -7,19 +13,38 @@ import (
 	"time"
 )
 
+// OrderForProcessing — минимальный набор данных о заказе, который нужен воркеру
+// для последующей проверки/обработки во внешнем сервисе начислений.
 type OrderForProcessing struct {
+	// Number — номер заказа.
 	Number string
+	// UserID — идентификатор пользователя, которому принадлежит заказ.
 	UserID int64
+	// Status — текущий статус заказа в системе лояльности.
 	Status string
 }
 
+// OrderProcessingRepository описывает операции, необходимые воркеру начислений.
+// Эти методы работают с БД и не содержат бизнес-логики.
 type OrderProcessingRepository interface {
+	// ClaimOrders выбирает из БД пакет заказов для обработки и помечает их
+	// как PROCESSING, чтобы другие воркеры не взяли те же записи.
+	//
+	// processingTimeout используется для повторного "захвата" заказов,
+	// которые зависли в PROCESSING дольше заданного времени.
 	ClaimOrders(
 		ctx context.Context,
 		limit int,
 		processingTimeout time.Duration,
 	) ([]OrderForProcessing, error)
 
+	// ApplyAccrualResultTx транзакционно применяет результат проверки заказа:
+	// обновляет статус и начисление (accrual), а при необходимости увеличивает
+	// баланс пользователя.
+	//
+	// Важно: метод должен быть идемпотентным в части начисления — повторное
+	// применение результата для уже обработанного заказа не должно увеличивать
+	// баланс повторно.
 	ApplyAccrualResultTx(
 		ctx context.Context,
 		orderNumber string,
@@ -28,8 +53,14 @@ type OrderProcessingRepository interface {
 	) error
 }
 
+// ClaimNewOrders выбирает из БД новые заказы со статусом NEW и переводит их в
+// статус PROCESSING. Использует SELECT ... FOR UPDATE SKIP LOCKED для безопасной
+// конкурентной обработки несколькими воркерами.
+//
+// Примечание: если в проекте используется ClaimOrders (с TTL для PROCESSING),
+// то ClaimNewOrders можно считать упрощённой версией без обработки "зависших"
+// заказов.
 func (repository *OrderRepositorySQL) ClaimNewOrders(ctx context.Context, limit int) ([]OrderForProcessing, error) {
-
 	rows, err := repository.database.QueryContext(
 		ctx,
 		`
@@ -68,11 +99,28 @@ func (repository *OrderRepositorySQL) ClaimNewOrders(ctx context.Context, limit 
 	return result, nil
 }
 
-func (repository *OrderRepositorySQL) ApplyAccrualResultTx(ctx context.Context, orderNumber string, newStatus string, accrual *float64) error {
+// ApplyAccrualResultTx применяет результат начисления в рамках транзакции.
+//
+// Алгоритм:
+//  1. Блокирует запись заказа (FOR UPDATE) и читает текущее состояние.
+//  2. Если заказ уже в финальном статусе (INVALID/PROCESSED) — коммит и выход.
+//  3. Обновляет статус и accrual заказа.
+//  4. Если новый статус PROCESSED и accrual задан и ранее начисления не было,
+//     увеличивает current_balance пользователя.
+//
+// Таким образом защищаемся от двойного начисления при повторной обработке.
+func (repository *OrderRepositorySQL) ApplyAccrualResultTx(
+	ctx context.Context,
+	orderNumber string,
+	newStatus string,
+	accrual *float64,
+) error {
+
 	transaction, err := repository.database.BeginTx(ctx, &sql.TxOptions{})
 	if err != nil {
 		return err
 	}
+	// Откатываем транзакцию, если Commit не будет выполнен.
 	defer func() { _ = transaction.Rollback() }()
 
 	var userID int64
@@ -88,6 +136,7 @@ func (repository *OrderRepositorySQL) ApplyAccrualResultTx(ctx context.Context, 
 		return err
 	}
 
+	// Финальные статусы: повторная обработка не должна менять баланс.
 	if currentStatus == "INVALID" || currentStatus == "PROCESSED" {
 		return transaction.Commit()
 	}
@@ -115,6 +164,7 @@ func (repository *OrderRepositorySQL) ApplyAccrualResultTx(ctx context.Context, 
 		return err
 	}
 
+	// Начисляем баланс только один раз: если раньше accrual был NULL.
 	if newStatus == "PROCESSED" && accrual != nil && !currentAccrual.Valid {
 		_, err = transaction.ExecContext(
 			ctx,
@@ -132,7 +182,21 @@ func (repository *OrderRepositorySQL) ApplyAccrualResultTx(ctx context.Context, 
 	return nil
 }
 
-func (repository *OrderRepositorySQL) ClaimOrders(ctx context.Context, limit int, processingTimeout time.Duration) ([]OrderForProcessing, error) {
+// ClaimOrders выбирает из БД пакет заказов для обработки и переводит их в PROCESSING.
+//
+// В выборку попадают:
+//   - NEW заказы;
+//   - PROCESSING заказы, которые "зависли" дольше processingTimeout
+//     (или у которых processing_started_at не был выставлен).
+//
+// Для конкурентной безопасной обработки используется FOR UPDATE SKIP LOCKED,
+// благодаря чему несколько воркеров не возьмут один и тот же заказ.
+func (repository *OrderRepositorySQL) ClaimOrders(
+	ctx context.Context,
+	limit int,
+	processingTimeout time.Duration,
+) ([]OrderForProcessing, error) {
+
 	rows, err := repository.database.QueryContext(
 		ctx,
 		`
@@ -146,7 +210,6 @@ func (repository *OrderRepositorySQL) ClaimOrders(ctx context.Context, limit int
 				AND (
 				  processing_started_at IS NULL
 				  OR processing_started_at < (now() - $2::interval)
-				
 				))
 			ORDER BY uploaded_at
 			LIMIT $1

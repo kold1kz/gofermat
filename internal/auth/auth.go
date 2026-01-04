@@ -1,3 +1,5 @@
+// Package auth содержит функции для аутентификации пользователей,
+// безопасной работы с паролями и выпуска/проверки JWT-токенов.
 package auth
 
 import (
@@ -5,27 +7,52 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/golang-jwt/jwt/v5"
+	jwt "github.com/golang-jwt/jwt/v5"
 	"golang.org/x/crypto/bcrypt"
 )
 
+// HashPassword хэширует пароль пользователя с использованием bcrypt.
+//
+// Используется при регистрации пользователя перед сохранением
+// пароля в базе данных.
 func HashPassword(password string) (string, error) {
-	hashedPasswordBytes, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
+	hashedPasswordBytes, err := bcrypt.GenerateFromPassword(
+		[]byte(password),
+		bcrypt.DefaultCost,
+	)
 	if err != nil {
 		return "", err
 	}
 	return string(hashedPasswordBytes), nil
 }
 
+// CheckPassword проверяет соответствие введённого пароля
+// сохранённому bcrypt-хэшу.
+//
+// Возвращает true, если пароль корректен.
 func CheckPassword(passwordHash string, password string) bool {
-	return bcrypt.CompareHashAndPassword([]byte(passwordHash), []byte(password)) == nil
+	return bcrypt.CompareHashAndPassword(
+		[]byte(passwordHash),
+		[]byte(password),
+	) == nil
 }
 
+// UserTokenClaims описывает набор JWT-клеймов пользователя.
+//
+// Включает логин пользователя и стандартные зарегистрированные клеймы JWT.
 type UserTokenClaims struct {
 	UserLogin string `json:"login"`
 	jwt.RegisteredClaims
 }
 
+// IssueUserJWTToken выпускает JWT-токен для аутентифицированного пользователя.
+//
+// В токен записываются:
+//   - идентификатор пользователя (Subject);
+//   - логин пользователя;
+//   - время выпуска и время истечения токена.
+//
+// Токен подписывается симметричным ключом.
 func IssueUserJWTToken(
 	jwtSigningSecret []byte,
 	userID int64,
@@ -54,6 +81,14 @@ func IssueUserJWTToken(
 	return signedTokenString, nil
 }
 
+// ParseUserJWTToken разбирает и валидирует JWT-токен пользователя.
+//
+// Проверяется:
+//   - корректность подписи;
+//   - используемый алгоритм подписи;
+//   - срок действия токена.
+//
+// При успешной проверке возвращает пользовательские клеймы.
 func ParseUserJWTToken(
 	jwtSigningSecret []byte,
 	tokenString string,
